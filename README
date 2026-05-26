@@ -1,0 +1,166 @@
+9gcp
+====
+
+Hacked up project for building and running a native 9front VM
+on Google Cloud.
+
+The basic flow is:
+
+```
+local raw disk		-> 
+qemu install/test	-> 
+GCS tarball			-> 
+GCP image			-> 
+GCP VM
+```
+
+It assumes the usual tools are already on `PATH`:   
+`gcloud`,   
+`gsutil`,  
+`qemu-img`,
+`qemu-system-x86_64`,  
+`expect`,
+`gtar`,  
+`jq`, and  
+`drawterm`.
+
+Setup
+-----
+
+Create local config:
+
+```
+cp env.example .gcp.env
+$EDITOR .gcp.env
+```
+
+Check the environment and required commands:
+
+```
+./dev env
+./dev deps
+```
+
+Local install
+-------------
+
+Create the raw disk:
+
+```
+./dev disk
+```
+
+Boot the 9front installer with `9front.iso` and `disk.raw`:
+
+```
+./dev vm 9front-iso
+```
+
+Install 9front onto `disk.raw`.
+
+Reboot locally to test:
+
+```
+./dev vm test
+```
+
+Before packaging for GCP, run the prep step:
+
+```
+./dev prep-gcp
+```
+
+This boots the installed disk headlessly and appends these lines to `plan9.ini`:
+
+```
+vgasize=text
+console=0
+nousbrc=
+```
+
+For a cpu/drawterm server, also configure 9front as a cpu/auth server. That
+part is intentionally still manual for now because it depends on the user,
+password, auth domain, and service policy. The boot config will eventually need:
+
+```
+service=cpu
+```
+
+GCP image
+---------
+
+Package and upload the raw disk:
+
+```
+./dev package 9front-test
+./dev bucket
+./dev upload 9front-test
+./dev image 9front-test
+```
+
+Create and inspect a VM:
+
+```
+./dev create 9front 9front-test
+./dev status 9front
+./dev serial 9front
+```
+
+Start and stop:
+
+```
+./dev stop 9front
+./dev start 9front
+```
+
+IAP Drawterm
+------------
+
+Create the firewall rule that lets Google IAP reach the drawterm/cpu ports on
+the VM internal IP:
+
+```
+./dev fw-iap-drawterm
+```
+
+The rule opens:
+
+```
+tcp:567
+tcp:17019
+```
+
+but only from Google's IAP TCP forwarding range:
+
+```
+35.235.240.0/20
+```
+
+Open two local tunnels in two terminal windows:
+
+```
+./dev tunnel-auth
+./dev tunnel-rcpu
+```
+
+Then connect drawterm through localhost:
+
+```
+./dev term-iap eax
+```
+
+The VM does not need a public IP for IAP TCP forwarding. DNS is not part of the
+drawterm path.
+
+If you need the VM internal or external IP for inspection:
+
+```
+./dev ip 9front
+```
+
+Notes
+-----
+
+If using cwfs and the VM boots on the wrong disk (`sd01` vs `sd00`), at the
+boot prompt add `-c`, then enter the needed `filsys` lines. To make it
+permanent, append them to `/srv/cwfs.cmd` and reboot.

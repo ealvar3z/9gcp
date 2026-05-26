@@ -1,0 +1,339 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(dirname "$0")"
+
+if [[ -f ./.gcp.env ]]; then
+    # shellcheck disable=SC1091
+    source ./.gcp.env
+fi
+
+GCP_PROJECT_ID=${GCP_PROJECT_ID:-}
+GCP_REGION=${GCP_REGION:-us-east1}
+GCP_ZONE=${GCP_ZONE:-us-east1-b}
+GCP_BUCKET=${GCP_BUCKET:-}
+GCP_VM=${GCP_VM:-9front}
+GCP_IMAGE=${GCP_IMAGE:-9front}
+GCP_MACHINE=${GCP_MACHINE:-e2-custom-4-3072}
+GCP_NETWORK=${GCP_NETWORK:-default}
+GCP_IAP_CIDR=${GCP_IAP_CIDR:-35.235.240.0/20}
+GCP_FIREWALL_IAP_DRAWTERM=${GCP_FIREWALL_IAP_DRAWTERM:-9front-iap-drawterm}
+LOCAL_AUTH_PORT=${LOCAL_AUTH_PORT:-1567}
+LOCAL_RCPU_PORT=${LOCAL_RCPU_PORT:-17019}
+DISK=${DISK:-disk.raw}
+ISO=${ISO:-9front.iso}
+DISK_SIZE=${DISK_SIZE:-10G}
+QEMU_RAM=${QEMU_RAM:-1300}
+
+usage() {
+    cat <<'EOF'
+usage: ./dev COMMAND [ARGS]
+
+local image:
+  deps
+  env
+  disk [PATH]
+  vm 9front-iso|test
+  prep-gcp
+
+gcp image:
+  package [IMAGE]
+  bucket
+  upload [IMAGE]
+  image [IMAGE]
+
+gcp vm:
+  create [VM] [IMAGE]
+  start [VM]
+  stop [VM]
+  status [VM]
+  serial [VM]
+  ip [VM]
+  fw-iap-drawterm
+  tunnel-auth [VM]
+  tunnel-rcpu [VM]
+  term-iap [USER]
+EOF
+}
+
+die() {
+    printf 'error: %s\n' "$*" >&2
+    exit 1
+}
+
+need_cmd() {
+    command -v "$1" >/dev/null 2>&1 || die "missing required command: $1"
+}
+
+need_project() {
+    [[ -n "$GCP_PROJECT_ID" ]] || die "set GCP_PROJECT_ID in .gcp.env"
+}
+
+need_bucket() {
+    [[ -n "$GCP_BUCKET" ]] || die "set GCP_BUCKET in .gcp.env"
+}
+
+cpus() {
+    sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || printf 2
+}
+
+deps() {
+    need_cmd qemu-img
+    need_cmd qemu-system-x86_64
+    need_cmd expect
+    need_cmd gtar
+    need_cmd gcloud
+    need_cmd gsutil
+    need_cmd drawterm
+    need_cmd jq
+
+    printf 'qemu-img: %s\n' "$(command -v qemu-img)"
+    printf 'qemu-system-x86_64: %s\n' "$(command -v qemu-system-x86_64)"
+    printf 'expect: %s\n' "$(command -v expect)"
+    printf 'gtar: %s\n' "$(command -v gtar)"
+    printf 'gcloud: %s\n' "$(command -v gcloud)"
+    printf 'gsutil: %s\n' "$(command -v gsutil)"
+    printf 'drawterm: %s\n' "$(command -v drawterm)"
+    printf 'jq: %s\n' "$(command -v jq)"
+}
+
+env_show() {
+    cat <<EOF
+GCP_PROJECT_ID=$GCP_PROJECT_ID
+GCP_REGION=$GCP_REGION
+GCP_ZONE=$GCP_ZONE
+GCP_BUCKET=$GCP_BUCKET
+GCP_VM=$GCP_VM
+GCP_IMAGE=$GCP_IMAGE
+GCP_MACHINE=$GCP_MACHINE
+GCP_NETWORK=$GCP_NETWORK
+GCP_IAP_CIDR=$GCP_IAP_CIDR
+GCP_FIREWALL_IAP_DRAWTERM=$GCP_FIREWALL_IAP_DRAWTERM
+LOCAL_AUTH_PORT=$LOCAL_AUTH_PORT
+LOCAL_RCPU_PORT=$LOCAL_RCPU_PORT
+DISK=$DISK
+ISO=$ISO
+DISK_SIZE=$DISK_SIZE
+QEMU_RAM=$QEMU_RAM
+EOF
+}
+
+disk() {
+    local disk_path=${1:-$DISK}
+    [[ ! -e "$disk_path" ]] || die "disk already exists: $disk_path"
+    qemu-img create -f raw "$disk_path" "$DISK_SIZE"
+}
+
+vm() {
+    local mode=${1:-}
+    local opts=()
+
+    case "$mode" in
+    9front-iso)
+        [[ -f "$ISO" ]] || die "missing iso: $ISO"
+        [[ -f "$DISK" ]] || die "missing disk: $DISK"
+        opts+=(
+            -drive "if=none,id=vd0,format=raw,file=$DISK"
+            -device scsi-hd,drive=vd0
+            -drive "if=none,id=vd3,format=raw,file=$ISO"
+            -device scsi-cd,drive=vd3,bootindex=0
+        )
+        ;;
+    test)
+        [[ -f "$DISK" ]] || die "missing disk: $DISK"
+        opts+=(
+            -drive "if=none,id=vd0,format=raw,file=$DISK"
+            -device scsi-hd,drive=vd0
+        )
+        ;;
+    *)
+        die "usage: ./dev vm 9front-iso|test"
+        ;;
+    esac
+
+    qemu-system-x86_64 \
+        -m "$QEMU_RAM" \
+        -smp "$(cpus)" \
+        -net user \
+        -net nic,model=e1000 \
+        -device virtio-scsi-pci,id=scsi \
+        "${opts[@]}"
+}
+
+prep_gcp() {
+    [[ -f "$DISK" ]] || die "missing disk: $DISK"
+    TARGET_RAW="$DISK" \
+        QEMU_SYSTEM="qemu-system-x86_64" \
+        expect expect/prep-gcp-amd64.exp
+}
+
+package_image() {
+    local name=${1:-$GCP_IMAGE}
+    [[ -n "$name" ]] || die "usage: ./dev package IMAGE"
+    [[ -f "$DISK" ]] || die "missing disk: $DISK"
+    gtar --format=oldgnu -Sczf "$name.tar.gz" "$DISK"
+}
+
+bucket() {
+    need_bucket
+    gsutil ls "gs://$GCP_BUCKET" >/dev/null 2>&1 || gsutil mb -l "$GCP_REGION" "gs://$GCP_BUCKET"
+}
+
+upload() {
+    local name=${1:-$GCP_IMAGE}
+    [[ -n "$name" ]] || die "usage: ./dev upload IMAGE"
+    need_bucket
+    [[ -f "$name.tar.gz" ]] || die "missing package: $name.tar.gz"
+    bucket
+    gsutil rm "gs://$GCP_BUCKET/$name.tar.gz" >/dev/null 2>&1 || true
+    gsutil cp "$name.tar.gz" "gs://$GCP_BUCKET/"
+}
+
+image() {
+    local name=${1:-$GCP_IMAGE}
+    [[ -n "$name" ]] || die "usage: ./dev image IMAGE"
+    need_project
+    need_bucket
+    gcloud compute images delete "$name" \
+        --project="$GCP_PROJECT_ID" \
+        --quiet >/dev/null 2>&1 || true
+    gcloud compute images create "$name" \
+        --project="$GCP_PROJECT_ID" \
+        --storage-location="$GCP_REGION" \
+        --source-uri="gs://$GCP_BUCKET/$name.tar.gz"
+}
+
+create() {
+    local vm_name=${1:-$GCP_VM}
+    local image_name=${2:-$GCP_IMAGE}
+    [[ -n "$vm_name" && -n "$image_name" ]] || die "usage: ./dev create VM IMAGE"
+    need_project
+    gcloud compute instances create "$vm_name" \
+        --project="$GCP_PROJECT_ID" \
+        --zone="$GCP_ZONE" \
+        --machine-type="$GCP_MACHINE" \
+        --image="$image_name" \
+        --metadata serial-port-enable=TRUE \
+        --can-ip-forward \
+        --network="$GCP_NETWORK"
+}
+
+start() {
+    local vm_name=${1:-$GCP_VM}
+    [[ -n "$vm_name" ]] || die "usage: ./dev start VM"
+    need_project
+    gcloud compute instances start "$vm_name" \
+        --project="$GCP_PROJECT_ID" \
+        --zone="$GCP_ZONE"
+}
+
+stop() {
+    local vm_name=${1:-$GCP_VM}
+    [[ -n "$vm_name" ]] || die "usage: ./dev stop VM"
+    need_project
+    gcloud compute instances stop "$vm_name" \
+        --project="$GCP_PROJECT_ID" \
+        --zone="$GCP_ZONE"
+}
+
+status() {
+    local vm_name=${1:-}
+    need_project
+    if [[ -n "$vm_name" ]]; then
+        gcloud compute instances describe "$vm_name" \
+            --project="$GCP_PROJECT_ID" \
+            --zone="$GCP_ZONE" \
+            --format='table(name,status,machineType.basename(),networkInterfaces[0].networkIP,networkInterfaces[0].accessConfigs[0].natIP)'
+    else
+        gcloud compute instances list \
+            --project="$GCP_PROJECT_ID"
+    fi
+}
+
+serial() {
+    local vm_name=${1:-$GCP_VM}
+    [[ -n "$vm_name" ]] || die "usage: ./dev serial VM"
+    need_project
+    gcloud compute connect-to-serial-port "$vm_name" \
+        --project="$GCP_PROJECT_ID" \
+        --zone="$GCP_ZONE"
+}
+
+ip() {
+    local vm_name=${1:-$GCP_VM}
+    [[ -n "$vm_name" ]] || die "usage: ./dev ip VM"
+    need_project
+    gcloud compute instances describe "$vm_name" \
+        --project="$GCP_PROJECT_ID" \
+        --zone="$GCP_ZONE" \
+        --format='value(networkInterfaces[0].accessConfigs[0].natIP)'
+}
+
+fw_iap_drawterm() {
+    need_project
+    gcloud compute firewall-rules delete "$GCP_FIREWALL_IAP_DRAWTERM" \
+        --project="$GCP_PROJECT_ID" \
+        --quiet >/dev/null 2>&1 || true
+    gcloud compute firewall-rules create "$GCP_FIREWALL_IAP_DRAWTERM" \
+        --project="$GCP_PROJECT_ID" \
+        --network="$GCP_NETWORK" \
+        --direction=INGRESS \
+        --priority=1000 \
+        --action=ALLOW \
+        --rules=tcp:567,tcp:17019 \
+        --source-ranges="$GCP_IAP_CIDR"
+}
+
+tunnel_auth() {
+    local vm_name=${1:-$GCP_VM}
+    [[ -n "$vm_name" ]] || die "usage: ./dev tunnel-auth VM"
+    need_project
+    gcloud compute start-iap-tunnel "$vm_name" 567 \
+        --project="$GCP_PROJECT_ID" \
+        --zone="$GCP_ZONE" \
+        --local-host-port="localhost:$LOCAL_AUTH_PORT"
+}
+
+tunnel_rcpu() {
+    local vm_name=${1:-$GCP_VM}
+    [[ -n "$vm_name" ]] || die "usage: ./dev tunnel-rcpu VM"
+    need_project
+    gcloud compute start-iap-tunnel "$vm_name" 17019 \
+        --project="$GCP_PROJECT_ID" \
+        --zone="$GCP_ZONE" \
+        --local-host-port="localhost:$LOCAL_RCPU_PORT"
+}
+
+term_iap() {
+    local user=${1:-eax}
+    exec drawterm -h localhost -a "tcp!localhost!$LOCAL_AUTH_PORT" -u "$user"
+}
+
+cmd=${1:-}
+if [[ $# -gt 0 ]]; then
+    shift
+fi
+
+case "$cmd" in
+deps) deps "$@" ;;
+env) env_show "$@" ;;
+disk) disk "$@" ;;
+vm) vm "$@" ;;
+prep-gcp) prep_gcp "$@" ;;
+package) package_image "$@" ;;
+bucket) bucket "$@" ;;
+upload) upload "$@" ;;
+image) image "$@" ;;
+create) create "$@" ;;
+start) start "$@" ;;
+stop) stop "$@" ;;
+status) status "$@" ;;
+serial) serial "$@" ;;
+ip) ip "$@" ;;
+fw-iap-drawterm) fw_iap_drawterm "$@" ;;
+tunnel-auth) tunnel_auth "$@" ;;
+tunnel-rcpu) tunnel_rcpu "$@" ;;
+term-iap) term_iap "$@" ;;
+-h|--help|help|"") usage ;;
+*) die "unknown command: $cmd" ;;
+esac

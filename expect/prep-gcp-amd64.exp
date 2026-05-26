@@ -1,0 +1,41 @@
+#!/usr/bin/expect -f
+
+set timeout -1
+
+if {![info exists env(TARGET_RAW)]} {
+  puts stderr "TARGET_RAW is required"
+  exit 1
+}
+
+set qemu [expr {[info exists env(QEMU_SYSTEM)] ? $env(QEMU_SYSTEM) : "qemu-system-x86_64"}]
+
+spawn $qemu -m 1300 -smp 2 \
+  -net user \
+  -net nic,model=e1000 \
+  -device virtio-scsi-pci,id=scsi \
+  -drive if=none,id=vd0,format=raw,file=$env(TARGET_RAW) \
+  -device scsi-hd,drive=vd0 \
+  -nographic
+
+expect "bootfile="
+send "\n"
+expect ">"
+send "console=0\n"
+expect ">"
+send "boot\n"
+expect "bootargs is"
+send "\n"
+expect "user"
+send "\n"
+expect "%"
+
+send "9fs 9fat\n"
+expect "%"
+send "if(! grep -s '^vgasize=text$' /n/9/plan9.ini) echo 'vgasize=text' >> /n/9/plan9.ini\n"
+expect "%"
+send "if(! grep -s '^console=0$' /n/9/plan9.ini) echo 'console=0' >> /n/9/plan9.ini\n"
+expect "%"
+send "if(! grep -s '^nousbrc=$' /n/9/plan9.ini) echo 'nousbrc=' >> /n/9/plan9.ini\n"
+expect "%"
+send "fshalt\n"
+expect "done halting"
